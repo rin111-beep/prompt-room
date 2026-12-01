@@ -29,7 +29,15 @@ const json = (status: number, body: unknown) =>
     status,
     headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" },
   });
-const fail = (status: number, code: string, message: string) => json(status, { error: { code, message } });
+const fail = (status: number, code: string, message: string, detail?: string) =>
+  json(status, { error: detail ? { code, message, detail } : { code, message } });
+
+/** 문제를 찾을 수 있게 업스트림 상태와 메시지 일부를 남긴다(키는 들어가지 않는다). */
+const upDetail = (who: string, status: number, body: { error?: { status?: string; type?: string; message?: string } }) => {
+  const d = `${who} ${status} ${body.error?.status ?? body.error?.type ?? ""}: ${(body.error?.message ?? "").slice(0, 300)}`;
+  console.error("[prompt-room] upstream error", d);
+  return d;
+};
 
 interface Body {
   task?: unknown;
@@ -170,7 +178,7 @@ async function callAnthropic(p: Provider, task: string, content: Block[]): Promi
       /* 본문 없음 */
     }
     const err = upstreamError(up.status, e.error?.type ?? "", e.error?.message ?? "", p.model);
-    return fail(up.status === 429 ? 429 : 502, err.code, err.message);
+    return fail(up.status === 429 ? 429 : 502, err.code, err.message, upDetail("anthropic", up.status, e));
   }
   return relay(up.body, (ev, send, st) => {
     const d = ev.delta as { type?: string; text?: string; stop_reason?: string } | undefined;
@@ -199,8 +207,8 @@ async function callGemini(p: Provider, task: string, content: Block[]): Promise<
         generationConfig: { maxOutputTokens: (MAX_TOKENS[task] ?? 4000) * 3 },
       }),
     });
-  } catch {
-    return fail(502, "network", "AI 서버에 연결하지 못했어요.");
+  } catch (x) {
+    return fail(502, "network", "AI 서버에 연결하지 못했어요.", "gemini fetch: " + String(x).slice(0, 200));
   }
   if (!up.ok || !up.body) {
     let e: { error?: { status?: string; message?: string } } = {};
@@ -210,7 +218,7 @@ async function callGemini(p: Provider, task: string, content: Block[]): Promise<
       /* 본문 없음 */
     }
     const err = geminiError(up.status, e, p.model);
-    return fail(up.status === 429 ? 429 : 502, err.code, err.message);
+    return fail(up.status === 429 ? 429 : 502, err.code, err.message, upDetail("gemini", up.status, e));
   }
   return relay(up.body, (ev, send, st) => {
     if (ev.error) {
