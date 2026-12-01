@@ -10,7 +10,7 @@
 const ANTHROPIC_URL = "https://api.anthropic.com/v1/messages";
 const DEFAULT_MODEL = "claude-sonnet-5-5";
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/";
-const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const TASKS = new Set(["extractRoomRules", "runRoom", "improveRoomRules"]);
 const IMAGE_TYPES = new Set(["image/png", "image/jpeg"]);
 const MAX_PROMPT_CHARS = 120_000;
@@ -195,7 +195,9 @@ async function callAnthropic(p: Provider, task: string, content: Block[]): Promi
 }
 
 /** 모델이 붐비거나(503) 한도에 걸리면 다음 모델로 넘어간다(모두 무료 등급 지원 모델). */
-const GEMINI_FALLBACKS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
+const GEMINI_FALLBACKS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"];
+/** 모델이 응답을 시작하지 않고 붙잡고 있으면 이 시간 뒤 다음 모델로 넘어간다 */
+const FIRST_BYTE_MS = 20_000;
 const RETRYABLE = new Set([404, 429, 500, 503, 504]);
 
 /**
@@ -228,19 +230,32 @@ function callGemini(p: Provider, task: string, content: Block[]): Response {
       try {
         for (const model of models) {
           let up: Response;
+          const ac = new AbortController();
+          const timer = setTimeout(() => ac.abort(), FIRST_BYTE_MS);
           try {
             up = await fetch(`${GEMINI_URL}${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
               method: "POST",
               headers: { "content-type": "application/json", "x-goog-api-key": p.key },
+              signal: ac.signal,
               body: JSON.stringify({
                 contents: [{ role: "user", parts }],
                 generationConfig: { maxOutputTokens: (MAX_TOKENS[task] ?? 4000) * 3 },
               }),
             });
           } catch (x) {
+            clearTimeout(timer);
+            if (ac.signal.aborted) {
+              // 응답이 너무 늦으면 붐비는 것으로 보고 다음 모델로
+              lastStatus = 504;
+              lastModel = model;
+              lastBody = { error: { status: "TIMEOUT", message: `${FIRST_BYTE_MS / 1000}초 안에 응답이 없음` } };
+              console.warn("[prompt-room] timeout", model);
+              continue;
+            }
             send({ error: { code: "network", message: "AI 서버에 연결하지 못했어요.", detail: String(x).slice(0, 200) } });
             return finish();
           }
+          clearTimeout(timer);
           if (up.ok && up.body) {
             if (model !== p.model) console.warn(`[prompt-room] ${p.model} 대신 ${model} 사용`);
             reader = up.body.getReader();
