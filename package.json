@@ -1,0 +1,19 @@
+{
+  "name": "prompt-room",
+  "version": "1.0.0",
+  "private": true,
+  "description": "잘된 AI 대화를 작업방으로 저장하고, 파일을 넣는 것만으로 반복 실행하는 웹앱",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.json && tsc -p netlify/edge-functions/tsconfig.json",
+    "dev": "netlify dev",
+    "test": "tsx tests/e2e.mjs && tsx tests/server.test.mts && tsx tests/markdown.test.mts"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0",
+    "typescript": "^5.6.0",
+    "playwright": "^1.48.0",
+    "tsx": "^4.19.0"
+  }
+}
