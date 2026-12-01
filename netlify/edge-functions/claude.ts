@@ -198,71 +198,123 @@ async function callAnthropic(p: Provider, task: string, content: Block[]): Promi
 const GEMINI_FALLBACKS = ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"];
 const RETRYABLE = new Set([404, 429, 500, 503, 504]);
 
-async function callGemini(p: Provider, task: string, content: Block[]): Promise<Response> {
+/**
+ * 응답 머리를 바로 돌려주고, 모델 고르기·대기·결과 전달은 스트림 안에서 한다.
+ * (Edge Function은 일정 시간 안에 응답을 시작해야 해서, AI가 생각하는 동안에도 10초마다 신호를 보낸다)
+ */
+function callGemini(p: Provider, task: string, content: Block[]): Response {
   const parts = content.map((b) => (b.type === "text" ? { text: b.text } : { inline_data: { mime_type: b.source.media_type, data: b.source.data } }));
   const models = [p.model, ...GEMINI_FALLBACKS.filter((m) => m !== p.model)];
-  let lastStatus = 0;
-  let lastBody: { error?: { status?: string; message?: string } } = {};
-  let lastModel = p.model;
-  for (let i = 0; i < models.length; i++) {
-    const model = models[i];
-    let up: Response;
-    try {
-      up = await fetch(`${GEMINI_URL}${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-goog-api-key": p.key },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts }],
-          // 생각(thinking)에도 토큰이 들어가므로 넉넉히 잡는다
-          generationConfig: { maxOutputTokens: (MAX_TOKENS[task] ?? 4000) * 3 },
-        }),
-      });
-    } catch (x) {
-      return fail(502, "network", "AI 서버에 연결하지 못했어요.", "gemini fetch: " + String(x).slice(0, 200));
-    }
-    if (up.ok && up.body) {
-      if (model !== p.model) console.warn(`[prompt-room] ${p.model} 대신 ${model} 사용`);
-      return relayGemini(up.body, model);
-    }
-    lastStatus = up.status;
-    lastModel = model;
-    lastBody = {};
-    try {
-      lastBody = await up.json();
-    } catch {
-      /* 본문 없음 */
-    }
-    upDetail("gemini " + model, up.status, lastBody);
-    if (!RETRYABLE.has(up.status)) break; // 키 오류·잘못된 요청은 다른 모델로 해도 같다
-  }
-  const err = geminiError(lastStatus, lastBody, lastModel);
-  const busy = lastStatus === 503 || lastStatus === 500;
-  return fail(
-    lastStatus === 429 ? 429 : 502,
-    busy ? "upstream_error" : err.code,
-    busy ? "지금 Gemini 무료 모델들이 모두 붐벼요. 잠시 후 다시 시도해 주세요." : err.message,
-    upDetail("gemini " + lastModel, lastStatus, lastBody),
-  );
-}
-
-function relayGemini(body: ReadableStream<Uint8Array>, model: string): Response {
-  return relay(body, (ev, send, st) => {
-    if (ev.error) {
-      send({ error: geminiError(500, ev as { error?: { status?: string; message?: string } }, model) });
-      st.stop = true;
-      return;
-    }
-    const cand = (ev.candidates as { content?: { parts?: { text?: string; thought?: boolean }[] }; finishReason?: string }[] | undefined)?.[0];
-    const text = (cand?.content?.parts ?? []).filter((x) => !x.thought && x.text).map((x) => x.text).join("");
-    if (text) {
-      st.any = true;
-      send({ t: text });
-    }
-    if (cand?.finishReason === "MAX_TOKENS") st.truncated = true;
-    if (cand?.finishReason === "SAFETY" || cand?.finishReason === "PROHIBITED_CONTENT") {
-      send({ error: { code: "refused", message: "AI가 이 입력에 대한 답변을 거절했어요. 입력 내용을 바꿔 다시 시도해 주세요." } });
-      st.stop = true;
-    }
+  const enc = new TextEncoder();
+  let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+  const stream = new ReadableStream<Uint8Array>({
+    async start(ctl) {
+      let open = true;
+      const send = (o: unknown) => {
+        if (open) ctl.enqueue(enc.encode(JSON.stringify(o) + "\n"));
+      };
+      const ping = setInterval(() => send({ ping: 1 }), 10_000);
+      const finish = () => {
+        clearInterval(ping);
+        if (open) {
+          open = false;
+          ctl.close();
+        }
+      };
+      send({ ping: 1 });
+      let lastStatus = 0;
+      let lastBody: { error?: { status?: string; message?: string } } = {};
+      let lastModel = p.model;
+      try {
+        for (const model of models) {
+          let up: Response;
+          try {
+            up = await fetch(`${GEMINI_URL}${encodeURIComponent(model)}:streamGenerateContent?alt=sse`, {
+              method: "POST",
+              headers: { "content-type": "application/json", "x-goog-api-key": p.key },
+              body: JSON.stringify({
+                contents: [{ role: "user", parts }],
+                generationConfig: { maxOutputTokens: (MAX_TOKENS[task] ?? 4000) * 3 },
+              }),
+            });
+          } catch (x) {
+            send({ error: { code: "network", message: "AI 서버에 연결하지 못했어요.", detail: String(x).slice(0, 200) } });
+            return finish();
+          }
+          if (up.ok && up.body) {
+            if (model !== p.model) console.warn(`[prompt-room] ${p.model} 대신 ${model} 사용`);
+            reader = up.body.getReader();
+            const dec = new TextDecoder();
+            let buf = "";
+            let any = false;
+            let truncated = false;
+            for (;;) {
+              const { value, done } = await reader.read();
+              if (done) break;
+              buf += dec.decode(value, { stream: true });
+              let i: number;
+              while ((i = buf.indexOf("\n")) >= 0) {
+                const line = buf.slice(0, i).trim();
+                buf = buf.slice(i + 1);
+                if (!line.startsWith("data:")) continue;
+                let ev: Record<string, unknown>;
+                try {
+                  ev = JSON.parse(line.slice(5));
+                } catch {
+                  continue;
+                }
+                if (ev.error) {
+                  send({ error: geminiError(500, ev as { error?: { status?: string; message?: string } }, model) });
+                  return finish();
+                }
+                const cand = (ev.candidates as { content?: { parts?: { text?: string; thought?: boolean }[] }; finishReason?: string }[] | undefined)?.[0];
+                const text = (cand?.content?.parts ?? []).filter((x) => !x.thought && x.text).map((x) => x.text).join("");
+                if (text) {
+                  any = true;
+                  send({ t: text });
+                }
+                if (cand?.finishReason === "MAX_TOKENS") truncated = true;
+                if (cand?.finishReason === "SAFETY" || cand?.finishReason === "PROHIBITED_CONTENT") {
+                  send({ error: { code: "refused", message: "AI가 이 입력에 대한 답변을 거절했어요. 입력 내용을 바꿔 다시 시도해 주세요." } });
+                  return finish();
+                }
+              }
+            }
+            send(any ? { done: true, truncated } : { error: { code: "empty_completion", message: "AI가 빈 결과를 돌려줬어요." } });
+            return finish();
+          }
+          lastStatus = up.status;
+          lastModel = model;
+          lastBody = {};
+          try {
+            lastBody = await up.json();
+          } catch {
+            /* 본문 없음 */
+          }
+          upDetail("gemini " + model, up.status, lastBody);
+          if (!RETRYABLE.has(up.status)) break; // 키 오류·잘못된 요청은 다른 모델로 해도 같다
+        }
+        const err = geminiError(lastStatus, lastBody, lastModel);
+        const busy = lastStatus === 503 || lastStatus === 500 || lastStatus === 504;
+        send({
+          error: {
+            code: busy ? "upstream_error" : err.code,
+            message: busy ? "지금 Gemini 무료 모델들이 모두 붐벼요. 잠시 후 다시 시도해 주세요." : err.message,
+            detail: upDetail("gemini " + lastModel, lastStatus, lastBody),
+          },
+        });
+      } catch {
+        send({ error: { code: "upstream_error", message: "AI 응답을 받는 중 연결이 끊겼어요. 다시 시도해 주세요." } });
+      }
+      finish();
+    },
+    cancel() {
+      reader?.cancel().catch(() => {});
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { "content-type": "application/x-ndjson; charset=utf-8", "cache-control": "no-store", "x-accel-buffering": "no" },
   });
 }
 
