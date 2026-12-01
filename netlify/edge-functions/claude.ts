@@ -71,14 +71,23 @@ function upstreamError(status: number, type: string, message: string, model: str
   return { code: "upstream_error", message: "AI 서버에서 오류가 났어요. 잠시 후 다시 시도해 주세요." };
 }
 
-type Provider = { name: "anthropic" | "gemini"; key: string; model: string };
+type Provider = { name: "anthropic" | "gemini"; key: string; model: string; base?: string };
 
+/**
+ * 키 고르기: 사용자가 직접 넣은 GEMINI_API_KEY를 먼저 쓴다.
+ * (Netlify는 AI Gateway용 ANTHROPIC_API_KEY·ANTHROPIC_BASE_URL을 자동으로 넣기도 해서,
+ *  그 키가 있다고 Claude를 먼저 고르면 사용자가 고른 Gemini가 무시된다.)
+ * ANTHROPIC_BASE_URL이 있으면 그 주소(게이트웨이)로 보낸다.
+ */
 function pickProvider(): Provider | null {
   const e = env();
-  const ak = e.get("ANTHROPIC_API_KEY")?.trim();
-  if (ak) return { name: "anthropic", key: ak, model: e.get("ANTHROPIC_MODEL")?.trim() || DEFAULT_MODEL };
   const gk = e.get("GEMINI_API_KEY")?.trim();
   if (gk) return { name: "gemini", key: gk, model: e.get("GEMINI_MODEL")?.trim() || DEFAULT_GEMINI_MODEL };
+  const ak = e.get("ANTHROPIC_API_KEY")?.trim();
+  if (ak) {
+    const base = e.get("ANTHROPIC_BASE_URL")?.trim().replace(/\/+$/, "");
+    return { name: "anthropic", key: ak, model: e.get("ANTHROPIC_MODEL")?.trim() || DEFAULT_MODEL, base };
+  }
   return null;
 }
 
@@ -145,7 +154,7 @@ function relay(body: ReadableStream<Uint8Array>, onEvent: (ev: Record<string, un
 async function callAnthropic(p: Provider, task: string, content: Block[]): Promise<Response> {
   let up: Response;
   try {
-    up = await fetch(ANTHROPIC_URL, {
+    up = await fetch(p.base ? `${p.base}/v1/messages` : ANTHROPIC_URL, {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": p.key, "anthropic-version": "2023-06-01" },
       body: JSON.stringify({ model: p.model, max_tokens: MAX_TOKENS[task] ?? 4000, stream: true, messages: [{ role: "user", content }] }),
